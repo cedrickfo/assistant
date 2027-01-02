@@ -14,9 +14,19 @@ const props = defineProps({
     conversations: Array,
     current: Object,
     messages: Array,
+    totalCostMicroUsd: Number,
+    hasMissingCosts: Boolean,
     models: Object,
     defaultModel: String,
 });
+const threadProps = ['messages', 'totalCostMicroUsd', 'hasMissingCosts'];
+const dollars = new Intl.NumberFormat('fr-FR', {
+    minimumFractionDigits: 6,
+    maximumFractionDigits: 6,
+});
+function formatCost(microUsd) {
+    return dollars.format(microUsd / 1_000_000) + ' $';
+}
 const selectedModel = ref(props.defaultModel);
 const user = usePage().props.auth.user;
 const menu = ref(false);
@@ -29,7 +39,7 @@ const waiting = computed(
 );
 const { start, stop } = usePoll(
     3000,
-    { only: ['messages'] },
+    { only: threadProps },
     { autoStart: false },
 );
 watch(waiting, (pending) => (pending ? start() : stop()));
@@ -62,7 +72,7 @@ const { send, clearData } = useStream(url, {
     },
     onFinish: () => {
         router.reload({
-            only: ['messages', 'models'],
+            only: [...threadProps, 'models'],
             onFinish: () => {
                 active.value = false;
                 clearData();
@@ -197,6 +207,12 @@ function submitOnEnter(event) {
                     </h1>
                     <p class="text-xs text-slate-500">Conversation privée</p>
                 </div>
+                <p class="ml-auto shrink-0 text-right text-sm text-slate-600">
+                    {{ hasMissingCosts ? 'Total partiel' : 'Coût total' }}
+                    <strong class="block tabular-nums text-blue-950">{{
+                        formatCost(totalCostMicroUsd)
+                    }}</strong>
+                </p>
             </header>
             <section
                 ref="thread"
@@ -247,6 +263,19 @@ function submitOnEnter(event) {
                         <p v-else class="whitespace-pre-wrap">
                             {{ message.content }}
                         </p>
+                        <footer
+                            v-if="message.role === 'assistant'"
+                            class="mt-3 border-t border-slate-100 pt-2 text-xs leading-5 text-slate-600 tabular-nums"
+                        >
+                            {{ models[message.model] ?? message.model ?? 'Modèle inconnu' }}
+                            <template v-if="message.input_tokens != null">
+                                · Jetons en entrée : {{ message.input_tokens }}
+                            </template>
+                            <template v-if="message.output_tokens != null">
+                                · Jetons en sortie : {{ message.output_tokens }}
+                            </template>
+                            · {{ message.cost_micro_usd == null ? 'Coût indisponible' : formatCost(message.cost_micro_usd) }}
+                        </footer>
                         <p
                             v-if="
                                 message.status === 'failed' &&

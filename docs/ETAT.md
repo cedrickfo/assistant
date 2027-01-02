@@ -1,6 +1,6 @@
 # Où j’en suis
 
-La demande 2 de la marche 2 est terminée et O8 est réalisée. L’étudiant a vérifié les trois modèles, le changement de modèle dans un même fil et la conservation de la réflexion après rechargement. Le [journal du 2 janvier 2027](journal/2027-01-02.md) détaille les preuves (55 tests Laravel réussis, 571 assertions, 9 tests ignorés et 2 tests Vue réussis) et le léger écart de présentation de la réflexion.
+La demande 3 de la marche 2 est terminée et O9 est réalisée. Les coûts des réponses et des conversations s’affichent en dollars à six décimales. Le [journal du 2 janvier 2027](journal/2027-01-02.md) consigne les vérifications manuelles, les 60 tests Laravel réussis (788 assertions, 9 tests ignorés) et le coût calculé de dix questions avec GPT-6 Luna (0,001591 $).
 
 ## Les exigences
 
@@ -14,10 +14,10 @@ La demande 2 de la marche 2 est terminée et O8 est réalisée. L’étudiant a 
 | O6 | Gestion des données de carrière dans les pages | pas commencée |
 | O7 | Gestion des données par l’assistant et actions visibles dans le chat | pas commencée |
 | O8 | Choix entre trois modèles au moins et affichage de la réflexion disponible | prouvée par un test |
-| O9 | Coût en dollars par message et par conversation | pas commencée |
+| O9 | Coût en dollars par message et par conversation | prouvée par un test |
 | O10 | Messages d’erreur de l’IA en français | en cours |
 
 ## Prochaine action
 
 1. Vérifier dans le navigateur qu’après une interruption ou une limitation 429, une nouvelle question conserve les échanges terminés et ignore la question abandonnée.
-2. Attendre les consignes de l’étudiant avant de commencer la demande 3.
+2. Attendre les consignes de l’étudiant avant de commencer le chapitre 4.07.

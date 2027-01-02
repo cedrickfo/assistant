@@ -37,20 +37,28 @@ class ChatController extends Controller
             Gate::authorize('view', $conversation);
         }
 
+        $messages = $conversation ? $this->messages($conversation) : [];
+        $answers = collect($messages)->where('role', 'assistant')->where('status', 'completed');
+
         return Inertia::render('Chat', [
             'models' => config('ai.chat_models'),
             'defaultModel' => config('ai.chat_model'),
             'conversations' => Conversation::where('user_id', $request->user()->id)
                 ->latest('updated_at')->orderByDesc('id')->get(['id', 'title'])->toArray(),
             'current' => $conversation?->only('id', 'title'),
-            'messages' => $conversation ? $this->messages($conversation) : [],
+            'messages' => $messages,
+            'totalCostMicroUsd' => $answers->sum('cost_micro_usd'),
+            'hasMissingCosts' => $answers->whereNull('cost_micro_usd')->isNotEmpty(),
         ]);
     }
 
     /** @return array<int, array<string, mixed>> */
     private function messages(Conversation $conversation): array
     {
-        $query = $conversation->messages()->orderBy('id')->select(['id', 'role', 'content', 'status', 'model', 'reasoning']);
+        $query = $conversation->messages()->orderBy('id')->select([
+            'id', 'role', 'content', 'status', 'model', 'reasoning',
+            'input_tokens', 'output_tokens', 'cost_micro_usd',
+        ]);
         $messages = $query->get();
         if ($messages->last()?->status === 'streaming' && ($lock = ConversationLock::acquire($conversation))) {
             // Recheck after acquiring the lock: the original stream may have just finished.
@@ -171,6 +179,7 @@ class ChatController extends Controller
                             ->update(['status' => 'completed'])) {
                             $answer = new Message(['content' => $response->text]);
                             $answer->model = $model;
+                            $answer->recordUsage($response->usage->inputTokens, $response->usage->outputTokens);
                             $answer->reasoning = filled($response->reasoning) ? $response->reasoning : null;
                             $answer->role = 'assistant';
                             $answer->status = 'completed';

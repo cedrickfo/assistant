@@ -20,6 +20,12 @@ return [
         'openai/gpt-6-luna' => 'GPT-6 Luna',
         'qwen/qwen3.7-flash' => 'Qwen 3.7 Flash',
     ],
+    // OpenRouter standard rates on 2027-01-02, in USD per million tokens.
+    'chat_prices' => [
+        'openai/gpt-6-luna' => ['input' => '0.10', 'output' => '0.50'],
+        'deepseek/deepseek-v4.1-flash-1017' => ['input' => '0.04', 'output' => '0.30'],
+        'qwen/qwen3.7-flash' => ['input' => '0.03', 'output' => '0.13'],
+    ],
     'default_for_images' => 'gemini',
     'default_for_audio' => 'openai',
     'default_for_transcription' => 'openai',
