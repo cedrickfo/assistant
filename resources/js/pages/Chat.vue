@@ -14,7 +14,10 @@ const props = defineProps({
     conversations: Array,
     current: Object,
     messages: Array,
+    models: Object,
+    defaultModel: String,
 });
+const selectedModel = ref(props.defaultModel);
 const user = usePage().props.auth.user;
 const menu = ref(false);
 const thread = ref(null);
@@ -36,14 +39,30 @@ const url = computed(() =>
         : '',
 );
 
-const { data, send, clearData } = useStream(url, {
+const answer = ref('');
+const reasoning = ref('');
+let partialLine = '';
+
+const { send, clearData } = useStream(url, {
     headers: { Accept: 'application/json' },
+    onData(chunk) {
+        const lines = (partialLine + chunk).split('\n');
+        partialLine = lines.pop();
+        for (const line of lines) {
+            const event = JSON.parse(line);
+            if (event.type === 'reasoning') {
+                reasoning.value += event.delta;
+            } else if (event.type === 'text') {
+                answer.value += event.delta;
+            }
+        }
+    },
     onError: () => {
         failed.value = true;
     },
     onFinish: () => {
         router.reload({
-            only: ['messages'],
+            only: ['messages', 'models'],
             onFinish: () => {
                 active.value = false;
                 clearData();
@@ -61,6 +80,9 @@ function scrollToEnd() {
 function requestReply() {
     if (!active.value) {
         failed.value = false;
+        partialLine = '';
+        answer.value = '';
+        reasoning.value = '';
         active.value = true;
         send();
     }
@@ -80,7 +102,7 @@ onMounted(() => {
     startReply();
 });
 watch(last, startReply, { flush: 'post' });
-watch([data, last], scrollToEnd, { flush: 'post' });
+watch([answer, last], scrollToEnd, { flush: 'post' });
 
 function submitOnEnter(event) {
     if (!event.shiftKey && !event.isComposing) {
@@ -220,6 +242,7 @@ function submitOnEnter(event) {
                         <ChatAnswer
                             v-if="message.role === 'assistant'"
                             :content="message.content"
+                            :reasoning="message.reasoning"
                         />
                         <p v-else class="whitespace-pre-wrap">
                             {{ message.content }}
@@ -239,7 +262,11 @@ function submitOnEnter(event) {
                         class="rounded-2xl bg-white p-5 shadow-sm"
                     >
                         <h2 class="mb-1 text-sm font-bold">CareerAssistant</h2>
-                        <ChatAnswer v-if="data" :content="data" />
+                        <ChatAnswer
+                            v-if="answer || reasoning"
+                            :content="answer"
+                            :reasoning="reasoning"
+                        />
                         <p v-else role="status" class="animate-pulse">
                             Préparation de la réponse…
                         </p>
@@ -255,7 +282,14 @@ function submitOnEnter(event) {
                         "
                         class="rounded-xl bg-amber-50 p-4 text-amber-950"
                     >
-                        <p v-if="last.status === 'failed'" role="alert">
+                        <p
+                            v-if="last.model && !models[last.model]"
+                            role="alert"
+                        >
+                            Ce modèle n’est plus disponible. Choisissez un autre
+                            modèle et renvoyez votre question.
+                        </p>
+                        <p v-else-if="last.status === 'failed'" role="alert">
                             La réponse a été interrompue. Votre question est
                             enregistrée. Vous pouvez réessayer ou poser une
                             autre question.
@@ -265,6 +299,7 @@ function submitOnEnter(event) {
                             question est enregistrée. Réessayez dans une minute.
                         </p>
                         <button
+                            v-if="!last.model || models[last.model]"
                             type="button"
                             class="mt-2 font-semibold underline"
                             @click="requestReply"
@@ -286,9 +321,35 @@ function submitOnEnter(event) {
                 <Form
                     v-bind="store.form(current?.id)"
                     v-slot="{ errors, processing }"
-                    reset-on-success
+                    :reset-on-success="['content']"
                     class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm focus-within:ring-2 focus-within:ring-blue-500"
                 >
+                    <label
+                        class="mb-3 flex items-center gap-2 text-sm font-medium"
+                    >
+                        Modèle
+                        <select
+                            v-model="selectedModel"
+                            name="model"
+                            required
+                            class="min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5"
+                        >
+                            <option
+                                v-for="(label, id) in models"
+                                :key="id"
+                                :value="id"
+                            >
+                                {{ label }}
+                            </option>
+                        </select>
+                    </label>
+                    <p
+                        v-if="errors.model"
+                        role="alert"
+                        class="text-sm text-red-700"
+                    >
+                        {{ errors.model }}
+                    </p>
                     <textarea
                         name="content"
                         rows="2"

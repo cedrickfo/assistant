@@ -22,6 +22,7 @@ use Inertia\Response;
 use Laravel\Ai\Messages\AssistantMessage;
 use Laravel\Ai\Messages\UserMessage;
 use Laravel\Ai\Responses\StreamedAgentResponse;
+use Laravel\Ai\Streaming\Events\ReasoningDelta;
 use Laravel\Ai\Streaming\Events\StreamEnd;
 use Laravel\Ai\Streaming\Events\TextDelta;
 use RuntimeException;
@@ -37,6 +38,8 @@ class ChatController extends Controller
         }
 
         return Inertia::render('Chat', [
+            'models' => config('ai.chat_models'),
+            'defaultModel' => config('ai.chat_model'),
             'conversations' => Conversation::where('user_id', $request->user()->id)
                 ->latest('updated_at')->orderByDesc('id')->get(['id', 'title'])->toArray(),
             'current' => $conversation?->only('id', 'title'),
@@ -47,7 +50,7 @@ class ChatController extends Controller
     /** @return array<int, array<string, mixed>> */
     private function messages(Conversation $conversation): array
     {
-        $query = $conversation->messages()->orderBy('id')->select(['id', 'role', 'content', 'status']);
+        $query = $conversation->messages()->orderBy('id')->select(['id', 'role', 'content', 'status', 'model', 'reasoning']);
         $messages = $query->get();
         if ($messages->last()?->status === 'streaming' && ($lock = ConversationLock::acquire($conversation))) {
             // Recheck after acquiring the lock: the original stream may have just finished.
@@ -99,6 +102,7 @@ class ChatController extends Controller
             }
 
             $question = new Message(['content' => $content]);
+            $question->model = $request->validated('model', config('ai.chat_model'));
             $question->role = 'user';
             $question->status = 'pending';
             $thread->messages()->save($question);
@@ -122,6 +126,13 @@ class ChatController extends Controller
             ->update(['status' => 'streaming']);
         abort_unless($claimed === 1, 409);
 
+        $model = $message->model ?? config('ai.chat_model');
+        if (! isset(config('ai.chat_models')[$model])) {
+            $conversation->messages()->whereKey($message->id)->update(['status' => 'failed']);
+
+            return response()->json(['message' => 'Ce modèle n’est plus disponible. Choisissez un autre modèle.'], 422);
+        }
+
         $key = 'chat:generations:'.$conversation->user_id;
         if (RateLimiter::hit($key, 60) > 5) {
             $conversation->messages()->whereKey($message->id)->update(['status' => 'rate_limited']);
@@ -133,7 +144,7 @@ class ChatController extends Controller
 
         $preferences = $request->user()->custom_instructions;
 
-        return response()->stream(function () use ($conversation, $message, $lock, $preferences): Generator {
+        return response()->stream(function () use ($conversation, $message, $lock, $preferences, $model): Generator {
             try {
                 $previousMessages = $conversation->messages()->where('id', '<', $message->id)
                     ->where('status', 'completed')
@@ -148,17 +159,19 @@ class ChatController extends Controller
                 }
 
                 $stream = (new CareerAssistant($history, $preferences))->stream(
-                    $message->content, provider: 'openrouter', model: config('ai.chat_model')
-                )->then(function (StreamedAgentResponse $response) use ($conversation, $message): void {
+                    $message->content, provider: 'openrouter', model: $model
+                )->then(function (StreamedAgentResponse $response) use ($conversation, $message, $model): void {
                     $end = $response->events->last();
                     if (! $end instanceof StreamEnd || $end->reason !== 'stop' || blank($response->text)) {
                         throw new RuntimeException('Réponse incomplète.');
                     }
 
-                    DB::transaction(function () use ($conversation, $message, $response): void {
+                    DB::transaction(function () use ($conversation, $message, $response, $model): void {
                         if ($conversation->messages()->whereKey($message->id)->where('status', 'streaming')
                             ->update(['status' => 'completed'])) {
                             $answer = new Message(['content' => $response->text]);
+                            $answer->model = $model;
+                            $answer->reasoning = filled($response->reasoning) ? $response->reasoning : null;
                             $answer->role = 'assistant';
                             $answer->status = 'completed';
                             $conversation->messages()->save($answer);
@@ -167,8 +180,11 @@ class ChatController extends Controller
                 });
 
                 foreach ($stream as $event) {
-                    if ($event instanceof TextDelta) {
-                        yield $event->delta;
+                    if ($event instanceof TextDelta || $event instanceof ReasoningDelta) {
+                        yield json_encode([
+                            'type' => $event instanceof TextDelta ? 'text' : 'reasoning',
+                            'delta' => $event->delta,
+                        ], JSON_THROW_ON_ERROR)."\n";
                     }
                 }
             } catch (Throwable $error) {
@@ -178,6 +194,6 @@ class ChatController extends Controller
                     ->update(['status' => 'failed']);
                 $lock->release();
             }
-        }, 200, ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'private, no-store']);
+        }, 200, ['Content-Type' => 'application/x-ndjson; charset=UTF-8', 'Cache-Control' => 'private, no-store']);
     }
 }

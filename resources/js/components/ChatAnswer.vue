@@ -3,7 +3,10 @@ import DOMPurify from 'dompurify';
 import MarkdownIt from 'markdown-it';
 import { computed, onMounted, ref } from 'vue';
 
-const props = defineProps({ content: { type: String, required: true } });
+const props = defineProps({
+    content: { type: String, required: true },
+    reasoning: String,
+});
 const markdown = new MarkdownIt({ html: false, breaks: true });
 markdown.renderer.rules.image = () => '';
 
@@ -50,6 +53,13 @@ const safeHtml = computed(() =>
 
 <template>
     <div class="answer overflow-x-auto">
+        <details
+            v-if="reasoning?.trim()"
+            class="mb-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-700"
+        >
+            <summary class="cursor-pointer font-semibold">Réflexion</summary>
+            <p class="wrap-anywhere whitespace-pre-wrap">{{ reasoning }}</p>
+        </details>
         <div v-if="canRenderMarkdown" v-html="safeHtml" />
         <div v-else class="whitespace-pre-wrap">{{ content }}</div>
     </div>

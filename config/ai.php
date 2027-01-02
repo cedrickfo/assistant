@@ -15,6 +15,11 @@ return [
 
     'default' => 'openrouter',
     'chat_model' => 'openai/gpt-6-luna',
+    'chat_models' => [
+        'deepseek/deepseek-v4.1-flash-1017' => 'DeepSeek V4.1 Flash',
+        'openai/gpt-6-luna' => 'GPT-6 Luna',
+        'qwen/qwen3.7-flash' => 'Qwen 3.7 Flash',
+    ],
     'default_for_images' => 'gemini',
     'default_for_audio' => 'openai',
     'default_for_transcription' => 'openai',

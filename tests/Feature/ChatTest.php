@@ -8,15 +8,82 @@ use App\Models\Message;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Events\StartingStep;
 use Laravel\Ai\Events\StepCompleted;
 use Laravel\Ai\Messages\Message as AiMessage;
+use Laravel\Ai\Responses\AgentResponse;
 use RuntimeException;
 use Tests\TestCase;
 
 class ChatTest extends TestCase
 {
     use RefreshDatabase;
+
+    private function assertTextStream(TestResponse $response, string $expected): void
+    {
+        $text = '';
+        foreach (explode("\n", trim($response->assertOk()->streamedContent())) as $line) {
+            $event = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame('text', $event['type']);
+            $text .= $event['delta'];
+        }
+        $this->assertSame($expected, $text);
+    }
+
+    public function test_chat_model_rechecks_the_saved_choice_before_retry(): void
+    {
+        CareerAssistant::fake([fn () => throw new RuntimeException('Interruption')])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $this->post('/messages', ['content' => 'Salut', 'model' => 'qwen/qwen3.7-flash'])->assertRedirect();
+        $this->post('/chat/1/reponse/1')->assertStreamedContent('');
+        config(['ai.chat_models' => ['openai/gpt-6-luna' => 'GPT-6 Luna']]);
+        $this->postJson('/chat/1/reponse/1', ['model' => 'openai/gpt-6-luna'])->assertUnprocessable();
+        $this->assertDatabaseHas('messages', ['status' => 'failed', 'model' => 'qwen/qwen3.7-flash']);
+        CareerAssistant::assertPromptedTimes(1);
+    }
+
+    public function test_chat_model_uses_the_selected_model(): void
+    {
+        CareerAssistant::fake(['Bonjour'])->preventStrayPrompts();
+        $models = [];
+        Event::listen(StartingStep::class, function (StartingStep $step) use (&$models): void {
+            $models[] = $step->model;
+        });
+        $model = 'qwen/qwen3.7-flash';
+        $this->actingAs(User::factory()->create());
+        $this->post('/messages', ['content' => 'Bonjour', 'model' => $model])->assertRedirect();
+        $this->post('/chat/1/reponse/1')->assertOk()->streamedContent();
+
+        $this->assertSame([$model], $models);
+        $this->assertDatabaseHas('messages', ['role' => 'assistant', 'model' => $model]);
+    }
+
+    public function test_chat_model_rejects_unknown_models(): void
+    {
+        CareerAssistant::fake()->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $this->post('/messages', ['content' => 'Bonjour', 'model' => 'unknown'])->assertInvalid('model');
+        $this->assertDatabaseCount('messages', 0);
+        CareerAssistant::assertPromptedTimes(0);
+    }
+
+    public function test_chat_model_stores_reasoning_separately(): void
+    {
+        CareerAssistant::fake([AgentResponse::fakeWithReasoning('Deux fragments', 'Bonjour')])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $this->post('/messages', ['content' => 'Salut', 'model' => 'openai/gpt-6-luna'])->assertRedirect();
+        $stream = $this->post('/chat/1/reponse/1')->assertOk()->streamedContent();
+        $answer = Message::where('role', 'assistant')->sole();
+        $this->assertSame('Deux fragments', $answer->reasoning);
+        $this->assertSame('Bonjour', $answer->content);
+        $events = collect(explode("\n", trim($stream)))->map(fn (string $line) => json_decode($line, true, flags: JSON_THROW_ON_ERROR));
+        $this->assertSame('Deux fragments', $events->where('type', 'reasoning')->implode('delta', ''));
+        $this->assertSame('Bonjour', $events->where('type', 'text')->implode('delta', ''));
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page
+            ->where('messages.1.reasoning', 'Deux fragments')
+            ->where('messages.1.content', 'Bonjour'));
+    }
 
     public function test_o3_la_seconde_question_transmet_le_premier_echange_dans_ordre(): void
     {
@@ -132,7 +199,7 @@ class ChatTest extends TestCase
     {
         $this->post(route('messages.store', $thread), ['content' => $question])->assertRedirect();
         $message = $thread->messages()->where('status', 'pending')->sole();
-        $this->post(route('messages.stream', [$thread, $message]))->assertStreamedContent($answer);
+        $this->assertTextStream($this->post(route('messages.stream', [$thread, $message])), $answer);
     }
 
     public function test_mass_assignment_cannot_replace_the_owner_role_or_status(): void
@@ -185,9 +252,10 @@ class ChatTest extends TestCase
         $this->assertSame('user', $question->role);
         $this->assertSame('pending', $question->status);
         $this->assertSame($owner->id, $thread->refresh()->user_id);
-        $this->postJson(route('messages.stream', [$thread, $question]), [
+        $response = $this->postJson(route('messages.stream', [$thread, $question]), [
             'role' => 'user', 'status' => 'failed', 'content' => 'Fausse réponse',
-        ])->assertStreamedContent('Réponse du modèle');
+        ]);
+        $this->assertTextStream($response, 'Réponse du modèle');
         CareerAssistant::assertPrompted('Ma question');
         $this->assertDatabaseHas('messages', [
             'conversation_id' => $thread->id, 'role' => 'assistant',
@@ -213,7 +281,7 @@ class ChatTest extends TestCase
         $this->actingAs(User::factory()->create());
 
         for ($i = 0; $i < 5; $i++) {
-            $this->post($this->askForReply())->assertStreamedContent('Réponse');
+            $this->assertTextStream($this->post($this->askForReply()), 'Réponse');
         }
 
         CareerAssistant::assertPromptedTimes(5);
@@ -228,7 +296,7 @@ class ChatTest extends TestCase
         CareerAssistant::assertPromptedTimes(5);
 
         $this->actingAs(User::factory()->create());
-        $this->post($this->askForReply())->assertStreamedContent('Réponse');
+        $this->assertTextStream($this->post($this->askForReply()), 'Réponse');
         CareerAssistant::assertPromptedTimes(6);
     }
 
@@ -245,7 +313,7 @@ class ChatTest extends TestCase
         CareerAssistant::assertPromptedTimes(5);
 
         $this->travel(1)->second();
-        $this->post($url)->assertStreamedContent('Réponse');
+        $this->assertTextStream($this->post($url), 'Réponse');
         CareerAssistant::assertPromptedTimes(6);
         $this->get('/chat/1')->assertInertia(fn ($page) => $page
             ->has('messages', 4)->where('messages.2.status', 'completed'));
@@ -264,7 +332,7 @@ class ChatTest extends TestCase
             ->has('messages', 1)->where('messages.0.status', 'failed')
             ->where('messages.0.content', $question->content));
         CareerAssistant::assertPromptedTimes(0);
-        $this->post($url)->assertStreamedContent('Réponse complète');
+        $this->assertTextStream($this->post($url), 'Réponse complète');
         $this->post($url)->assertConflict();
         CareerAssistant::assertPromptedTimes(1);
         CareerAssistant::assertPrompted($question->content);
@@ -284,7 +352,7 @@ class ChatTest extends TestCase
             ->where('messages.0.status', 'streaming'));
         $this->post($url)->assertConflict();
         $this->post('/messages/1', ['content' => 'Autre question'])->assertInvalid('content');
-        $response->assertStreamedContent('Réponse tardive');
+        $this->assertTextStream($response, 'Réponse tardive');
         $this->assertDatabaseCount('messages', 2);
         CareerAssistant::assertPromptedTimes(1);
     }
@@ -300,10 +368,10 @@ class ChatTest extends TestCase
             }
         });
 
-        $this->post($url)->assertStreamedContent('Début de réponse');
+        $this->assertTextStream($this->post($url), 'Début de réponse');
         $this->assertDatabaseCount('messages', 1);
         $this->assertDatabaseHas('messages', ['role' => 'user', 'status' => 'failed']);
-        $this->post($url)->assertStreamedContent('Réponse complète');
+        $this->assertTextStream($this->post($url), 'Réponse complète');
         $this->assertDatabaseCount('messages', 2);
         $this->assertDatabaseHas('messages', ['role' => 'assistant', 'content' => 'Réponse complète']);
         CareerAssistant::assertPromptedTimes(2);
@@ -318,7 +386,7 @@ class ChatTest extends TestCase
         $url = $this->askForReply();
         $conversation = Conversation::sole();
 
-        $this->post($url)->assertStreamedContent($markdown);
+        $this->assertTextStream($this->post($url), $markdown);
         $this->assertDatabaseHas('messages', [
             'conversation_id' => $conversation->id,
             'role' => 'assistant',
@@ -346,11 +414,11 @@ class ChatTest extends TestCase
         $this->assertDatabaseHas('messages', ['content' => 'Où postuler ?', 'status' => 'pending']);
         $this->post('/messages/1', ['content' => 'Encore'])->assertInvalid('content');
         CareerAssistant::assertPromptedTimes(0);
-        $this->post('/chat/1/reponse/1')->assertStreamedContent('Un **stage** à Bruxelles.');
+        $this->assertTextStream($this->post('/chat/1/reponse/1'), 'Un **stage** à Bruxelles.');
         $this->assertDatabaseHas('messages', ['role' => 'assistant', 'content' => 'Un **stage** à Bruxelles.']);
         $this->post('/chat/1/reponse/1')->assertConflict();
         $this->post('/messages/1', ['content' => 'Comment relancer ?'])->assertRedirect();
-        $this->post('/chat/1/reponse/3')->assertStreamedContent('Deuxième réponse.');
+        $this->assertTextStream($this->post('/chat/1/reponse/3'), 'Deuxième réponse.');
         CareerAssistant::assertPrompted('Comment relancer ?');
         CareerAssistant::assertPromptedTimes(2);
         $this->get('/chat/1')->assertInertia(fn ($page) => $page->component('Chat')
