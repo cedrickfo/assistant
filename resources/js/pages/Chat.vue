@@ -6,6 +6,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import ChatAnswer from '@/components/ChatAnswer.vue';
 import { logout } from '@/routes';
 import { show, store as createConversation } from '@/routes/conversations';
+import { edit as editInstructions } from '@/routes/instructions';
 import { store, stream } from '@/routes/messages';
 import { edit } from '@/routes/profile';
 
@@ -142,6 +143,11 @@ function submitOnEnter(event) {
                 </Link>
             </nav>
             <div class="border-t border-slate-200 pt-4">
+                <Link
+                    :href="editInstructions()"
+                    class="mb-3 block font-medium text-blue-700 hover:underline"
+                    >Mes instructions</Link
+                >
                 <Link :href="edit()" class="block truncate font-semibold">{{
                     user.name
                 }}</Link>

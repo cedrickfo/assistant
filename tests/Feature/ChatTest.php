@@ -8,13 +8,132 @@ use App\Models\Message;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
+use Laravel\Ai\Events\StartingStep;
 use Laravel\Ai\Events\StepCompleted;
+use Laravel\Ai\Messages\Message as AiMessage;
 use RuntimeException;
 use Tests\TestCase;
 
 class ChatTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_o3_la_seconde_question_transmet_le_premier_echange_dans_ordre(): void
+    {
+        $first = 'Je vise un stage chez Digital Solutions.';
+        $answer = 'Quel poste visez-vous ?';
+        $second = 'Développeur web. Quelle entreprise ai-je citée ?';
+        CareerAssistant::fake([$answer, 'Autre réponse', 'Digital Solutions'])->preventStrayPrompts();
+        $calls = [];
+        Event::listen(StartingStep::class, function (StartingStep $step) use (&$calls): void {
+            $calls[] = array_map(fn (AiMessage $message) => [$message->role->value, $message->content], $step->messages);
+        });
+
+        $user = User::factory()->create();
+        $this->actingAs($user);
+        $thread = Conversation::createFor($user);
+        $this->sendQuestion($thread, $first, $answer);
+        $this->sendQuestion(Conversation::createFor($user), 'Autre fil', 'Autre réponse');
+        $this->sendQuestion($thread, $second, 'Digital Solutions');
+
+        $this->assertSame([['user', $first]], $calls[0]);
+        $this->assertSame([['user', $first], ['assistant', $answer], ['user', $second]], $calls[2]);
+    }
+
+    public function test_o3_exclut_les_questions_abandonnees_apres_echec_et_429(): void
+    {
+        $this->freezeTime();
+        CareerAssistant::fake([
+            'Quel poste ?',
+            'Réponse interrompue',
+            'Oui', 'Oui', 'Oui',
+            'Voici une piste.',
+        ])->preventStrayPrompts();
+        Event::listen(StepCompleted::class, function (StepCompleted $event): void {
+            if ($event->response->text === 'Réponse interrompue') {
+                throw new RuntimeException('Interruption avant la fin du flux');
+            }
+        });
+        $user = User::factory()->create();
+        $this->actingAs($user);
+        $thread = Conversation::createFor($user);
+        $this->sendQuestion($thread, 'Je cherche un stage.', 'Quel poste ?');
+        $this->sendQuestion($thread, 'Question interrompue', 'Réponse interrompue');
+        $this->assertSame('failed', $thread->messages()->latest('id')->firstOrFail()->status);
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->sendQuestion(Conversation::createFor($user), 'Autre fil', 'Oui');
+        }
+        $this->postJson($this->askForReply($thread->id))->assertStatus(429);
+        $this->assertSame('rate_limited', $thread->messages()->latest('id')->firstOrFail()->status);
+        $this->travel(61)->seconds();
+
+        $received = [];
+        Event::listen(StartingStep::class, function (StartingStep $step) use (&$received): void {
+            $received = array_map(fn (AiMessage $message) => [$message->role->value, $message->content], $step->messages);
+        });
+        $this->sendQuestion($thread, 'Développeur web.', 'Voici une piste.');
+        $this->assertSame([
+            ['user', 'Je cherche un stage.'],
+            ['assistant', 'Quel poste ?'],
+            ['user', 'Développeur web.'],
+        ], $received);
+    }
+
+    public function test_o3_la_consigne_inclut_uniquement_les_instructions_du_compte_actif(): void
+    {
+        CareerAssistant::fake(['Oui', 'Oui', 'Oui'])->preventStrayPrompts();
+        $instructions = [];
+        Event::listen(StartingStep::class, function (StartingStep $step) use (&$instructions): void {
+            $instructions[] = (string) $step->agent->instructions();
+        });
+        $alice = User::factory()->create(['custom_instructions' => 'Répondez en deux puces.']);
+        $bob = User::factory()->create(['custom_instructions' => 'Terminez par une question.']);
+
+        foreach ([$alice, $alice, $bob] as $user) {
+            $this->actingAs($user);
+            $this->sendQuestion(Conversation::createFor($user), 'Bonjour', 'Oui');
+        }
+
+        foreach ([$alice, $alice, $bob] as $index => $user) {
+            $other = $user === $alice ? $bob : $alice;
+            $this->assertStringContainsString('conseiller de carrière', $instructions[$index]);
+            $this->assertStringContainsString($user->custom_instructions, $instructions[$index]);
+            $this->assertStringNotContainsString($other->custom_instructions, $instructions[$index]);
+        }
+    }
+
+    public function test_instructions_are_private_and_can_be_cleared(): void
+    {
+        $this->get('/mes-instructions')->assertRedirect(route('login'));
+        $this->put('/mes-instructions')->assertRedirect(route('login'));
+        $owner = User::factory()->create();
+        $other = User::factory()->create(['custom_instructions' => 'Faites court.']);
+        $text = str_repeat('é', 500);
+
+        $this->actingAs($owner);
+        $this->assertFalse($owner->can('manageInstructions', $other));
+        $this->put('/mes-instructions', ['instructions' => $text, 'user_id' => $other->id])
+            ->assertRedirect('/mes-instructions');
+        $this->assertSame($text, $owner->refresh()->custom_instructions);
+        $this->get('/mes-instructions')->assertInertia(fn ($page) => $page
+            ->component('Instructions')->where('instructions', $text)->missing('auth.user.custom_instructions'));
+
+        $this->put('/mes-instructions', ['instructions' => $text.'é'])
+            ->assertInvalid(['instructions' => 'Les instructions ne peuvent pas dépasser 500 caractères.']);
+        $this->assertSame($text, $owner->refresh()->custom_instructions);
+        $this->put('/mes-instructions', ['instructions' => ''])->assertRedirect('/mes-instructions');
+        $this->assertNull($owner->refresh()->custom_instructions);
+        $this->actingAs($other->refresh())->get('/mes-instructions?user_id='.$owner->id)
+            ->assertInertia(fn ($page) => $page->where('instructions', 'Faites court.'));
+    }
+
+    private function sendQuestion(Conversation $thread, string $question, string $answer): void
+    {
+        $this->post(route('messages.store', $thread), ['content' => $question])->assertRedirect();
+        $message = $thread->messages()->where('status', 'pending')->sole();
+        $this->post(route('messages.stream', [$thread, $message]))->assertStreamedContent($answer);
+    }
 
     public function test_mass_assignment_cannot_replace_the_owner_role_or_status(): void
     {

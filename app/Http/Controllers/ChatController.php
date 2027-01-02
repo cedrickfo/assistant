@@ -19,6 +19,8 @@ use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
+use Laravel\Ai\Messages\AssistantMessage;
+use Laravel\Ai\Messages\UserMessage;
 use Laravel\Ai\Responses\StreamedAgentResponse;
 use Laravel\Ai\Streaming\Events\StreamEnd;
 use Laravel\Ai\Streaming\Events\TextDelta;
@@ -107,7 +109,7 @@ class ChatController extends Controller
         return to_route('conversations.show', $conversation);
     }
 
-    public function stream(Conversation $conversation, Message $message): StreamedResponse|JsonResponse
+    public function stream(Request $request, Conversation $conversation, Message $message): StreamedResponse|JsonResponse
     {
         Gate::authorize('stream', [$message, $conversation]);
 
@@ -129,9 +131,23 @@ class ChatController extends Controller
             ], 429, ['Retry-After' => RateLimiter::availableIn($key)]);
         }
 
-        return response()->stream(function () use ($conversation, $message, $lock): Generator {
+        $preferences = $request->user()->custom_instructions;
+
+        return response()->stream(function () use ($conversation, $message, $lock, $preferences): Generator {
             try {
-                $stream = (new CareerAssistant)->stream(
+                $previousMessages = $conversation->messages()->where('id', '<', $message->id)
+                    ->where('status', 'completed')
+                    ->orderBy('id')->get(['role', 'content']);
+                $history = [];
+                foreach ($previousMessages as $previous) {
+                    $history[] = match ($previous->role) {
+                        'user' => new UserMessage($previous->content),
+                        'assistant' => new AssistantMessage($previous->content),
+                        default => throw new RuntimeException('Rôle de message inconnu.'),
+                    };
+                }
+
+                $stream = (new CareerAssistant($history, $preferences))->stream(
                     $message->content, provider: 'openrouter', model: config('ai.chat_model')
                 )->then(function (StreamedAgentResponse $response) use ($conversation, $message): void {
                     $end = $response->events->last();
