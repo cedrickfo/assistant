@@ -1,0 +1,265 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Ai\Agents\CareerAssistant;
+use App\Models\Conversation;
+use App\Models\Message;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Event;
+use Laravel\Ai\Events\StepCompleted;
+use RuntimeException;
+use Tests\TestCase;
+
+class ChatTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_mass_assignment_cannot_replace_the_owner_role_or_status(): void
+    {
+        $conversation = new Conversation;
+        $conversation->user_id = 1;
+        $conversation->fill(['title' => 'Stage', 'user_id' => 2]);
+        $this->assertSame('Stage', $conversation->title);
+        $this->assertSame(1, $conversation->user_id);
+
+        $message = new Message;
+        $message->role = 'user';
+        $message->status = 'pending';
+        $message->fill(['content' => 'Bonjour', 'role' => 'assistant', 'status' => 'completed']);
+        $this->assertSame('Bonjour', $message->content);
+        $this->assertSame('user', $message->role);
+        $this->assertSame('pending', $message->status);
+    }
+
+    public function test_extra_fields_cannot_assign_a_conversation_to_another_account(): void
+    {
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        $this->actingAs($owner)->post('/conversations', ['user_id' => $other->id])->assertRedirect();
+        $this->post('/messages', ['user_id' => $other->id, 'content' => 'Mon stage'])->assertRedirect();
+
+        $this->assertDatabaseCount('conversations', 2);
+        $this->assertSame(2, Conversation::where('user_id', $owner->id)->count());
+    }
+
+    public function test_extra_fields_cannot_impersonate_the_assistant_or_complete_a_question(): void
+    {
+        CareerAssistant::fake(['Réponse du modèle'])->preventStrayPrompts();
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        $this->actingAs($other)->post('/conversations')->assertRedirect();
+        $foreign = Conversation::sole();
+        $this->actingAs($owner)->post('/conversations')->assertRedirect();
+        $thread = Conversation::where('user_id', $owner->id)->sole();
+
+        $this->post(route('messages.store', $thread), [
+            'content' => 'Ma question',
+            'user_id' => $other->id,
+            'conversation_id' => $foreign->id,
+            'role' => 'assistant',
+            'status' => 'completed',
+        ])->assertRedirect();
+        $question = Message::sole();
+        $this->assertSame($thread->id, $question->conversation_id);
+        $this->assertSame('user', $question->role);
+        $this->assertSame('pending', $question->status);
+        $this->assertSame($owner->id, $thread->refresh()->user_id);
+        $this->postJson(route('messages.stream', [$thread, $question]), [
+            'role' => 'user', 'status' => 'failed', 'content' => 'Fausse réponse',
+        ])->assertStreamedContent('Réponse du modèle');
+        CareerAssistant::assertPrompted('Ma question');
+        $this->assertDatabaseHas('messages', [
+            'conversation_id' => $thread->id, 'role' => 'assistant',
+            'status' => 'completed', 'content' => 'Réponse du modèle',
+        ]);
+    }
+
+    private function askForReply(?int $conversationId = null): string
+    {
+        $this->post(route('messages.store', ['conversation' => $conversationId]), [
+            'content' => 'Comment préparer mon entretien ?',
+        ])->assertRedirect();
+
+        $question = Message::latest('id')->firstOrFail();
+
+        return route('messages.stream', [$question->conversation_id, $question]);
+    }
+
+    private function useFiveGenerations(): void
+    {
+        $this->freezeTime();
+        CareerAssistant::fake(array_fill(0, 6, 'Réponse'))->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+
+        for ($i = 0; $i < 5; $i++) {
+            $this->post($this->askForReply())->assertStreamedContent('Réponse');
+        }
+
+        CareerAssistant::assertPromptedTimes(5);
+    }
+
+    public function test_generation_limit_is_shared_across_conversations_but_not_accounts(): void
+    {
+        $this->useFiveGenerations();
+        $url = $this->askForReply();
+        $this->postJson($url)->assertStatus(429)->assertHeader('Retry-After', '60')
+            ->assertJsonPath('message', 'Limite de 5 réponses par minute atteinte. Réessayez dans une minute.');
+        CareerAssistant::assertPromptedTimes(5);
+
+        $this->actingAs(User::factory()->create());
+        $this->post($this->askForReply())->assertStreamedContent('Réponse');
+        CareerAssistant::assertPromptedTimes(6);
+    }
+
+    public function test_generation_limit_allows_retry_without_extending_the_wait(): void
+    {
+        $this->useFiveGenerations();
+        $url = $this->askForReply(1);
+        $this->postJson($url)->assertStatus(429);
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page
+            ->has('messages', 3)->where('messages.2.status', 'rate_limited'));
+
+        $this->travel(59)->seconds();
+        $this->postJson($url)->assertStatus(429)->assertHeader('Retry-After', '1');
+        CareerAssistant::assertPromptedTimes(5);
+
+        $this->travel(1)->second();
+        $this->post($url)->assertStreamedContent('Réponse');
+        CareerAssistant::assertPromptedTimes(6);
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page
+            ->has('messages', 4)->where('messages.2.status', 'completed'));
+    }
+
+    public function test_reloading_an_orphaned_generation_allows_one_reply_to_the_original_question(): void
+    {
+        CareerAssistant::fake(['Réponse complète'])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $url = $this->askForReply();
+        $question = Message::sole();
+        $question->status = 'streaming';
+        $question->save();
+
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page
+            ->has('messages', 1)->where('messages.0.status', 'failed')
+            ->where('messages.0.content', $question->content));
+        CareerAssistant::assertPromptedTimes(0);
+        $this->post($url)->assertStreamedContent('Réponse complète');
+        $this->post($url)->assertConflict();
+        CareerAssistant::assertPromptedTimes(1);
+        CareerAssistant::assertPrompted($question->content);
+        $this->assertDatabaseCount('messages', 2);
+        $this->assertDatabaseHas('messages', ['id' => $question->id, 'status' => 'completed']);
+    }
+
+    public function test_a_live_stream_remains_exclusive_even_after_five_minutes(): void
+    {
+        CareerAssistant::fake(['Réponse tardive'])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $url = $this->askForReply();
+        $response = $this->post($url)->assertStreamed();
+        $this->travel(6)->minutes();
+
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page
+            ->where('messages.0.status', 'streaming'));
+        $this->post($url)->assertConflict();
+        $this->post('/messages/1', ['content' => 'Autre question'])->assertInvalid('content');
+        $response->assertStreamedContent('Réponse tardive');
+        $this->assertDatabaseCount('messages', 2);
+        CareerAssistant::assertPromptedTimes(1);
+    }
+
+    public function test_text_received_before_a_stream_failure_is_never_saved_as_an_answer(): void
+    {
+        CareerAssistant::fake(['Début de réponse', 'Réponse complète'])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $url = $this->askForReply();
+        Event::listen(StepCompleted::class, function (StepCompleted $event): void {
+            if ($event->response->text === 'Début de réponse') {
+                throw new RuntimeException('Interruption avant la fin du flux');
+            }
+        });
+
+        $this->post($url)->assertStreamedContent('Début de réponse');
+        $this->assertDatabaseCount('messages', 1);
+        $this->assertDatabaseHas('messages', ['role' => 'user', 'status' => 'failed']);
+        $this->post($url)->assertStreamedContent('Réponse complète');
+        $this->assertDatabaseCount('messages', 2);
+        $this->assertDatabaseHas('messages', ['role' => 'assistant', 'content' => 'Réponse complète']);
+        CareerAssistant::assertPromptedTimes(2);
+    }
+
+    public function test_reloading_a_conversation_returns_the_original_markdown_to_the_protected_renderer(): void
+    {
+        $fragments = json_decode(file_get_contents(__DIR__.'/../Unit/ChatAnswer.fragments.json'), true, flags: JSON_THROW_ON_ERROR);
+        $markdown = implode('', $fragments);
+        CareerAssistant::fake([$markdown])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create());
+        $url = $this->askForReply();
+        $conversation = Conversation::sole();
+
+        $this->post($url)->assertStreamedContent($markdown);
+        $this->assertDatabaseHas('messages', [
+            'conversation_id' => $conversation->id,
+            'role' => 'assistant',
+            'content' => $markdown,
+            'status' => 'completed',
+        ]);
+        $this->get(route('conversations.show', $conversation))
+            ->assertOk()
+            ->assertDontSee('<script>window.markdownExecuted', false)
+            ->assertDontSee('<img src="/favicon.svg?chat-image=html"', false)
+            ->assertInertia(fn ($page) => $page->component('Chat')
+                ->has('messages', 2)
+                ->where('messages.1.role', 'assistant')
+                ->where('messages.1.content', $markdown));
+        CareerAssistant::assertPromptedTimes(1);
+    }
+
+    public function test_private_chat_streams_only_the_latest_question_once(): void
+    {
+        CareerAssistant::fake(['Un **stage** à Bruxelles.', 'Deuxième réponse.'])->preventStrayPrompts();
+        $this->actingAs(User::factory()->unverified()->create());
+        $this->post('/conversations')->assertRedirect('/chat/1');
+        $this->post('/messages/1', ['content' => '   '])->assertInvalid('content');
+        $this->post('/messages/1', ['content' => 'Où postuler ?'])->assertRedirect('/chat/1');
+        $this->assertDatabaseHas('messages', ['content' => 'Où postuler ?', 'status' => 'pending']);
+        $this->post('/messages/1', ['content' => 'Encore'])->assertInvalid('content');
+        CareerAssistant::assertPromptedTimes(0);
+        $this->post('/chat/1/reponse/1')->assertStreamedContent('Un **stage** à Bruxelles.');
+        $this->assertDatabaseHas('messages', ['role' => 'assistant', 'content' => 'Un **stage** à Bruxelles.']);
+        $this->post('/chat/1/reponse/1')->assertConflict();
+        $this->post('/messages/1', ['content' => 'Comment relancer ?'])->assertRedirect();
+        $this->post('/chat/1/reponse/3')->assertStreamedContent('Deuxième réponse.');
+        CareerAssistant::assertPrompted('Comment relancer ?');
+        CareerAssistant::assertPromptedTimes(2);
+        $this->get('/chat/1')->assertInertia(fn ($page) => $page->component('Chat')
+            ->where('current.title', 'Où postuler ?')->has('messages', 4)
+            ->where('messages.3.content', 'Deuxième réponse.'));
+    }
+
+    public function test_another_account_cannot_read_write_or_generate(): void
+    {
+        CareerAssistant::fake()->preventStrayPrompts();
+        $this->actingAs(User::factory()->create())->post('/messages', ['content' => 'Privé'])->assertRedirect('/chat/1');
+        $this->actingAs(User::factory()->create())->get('/chat')->assertInertia(fn ($page) => $page->has('conversations', 0));
+        $this->get('/chat/1')->assertForbidden();
+        $this->post('/messages/1', ['content' => 'Non'])->assertForbidden();
+        $this->post('/chat/1/reponse/1')->assertForbidden();
+        $this->post('/conversations')->assertRedirect('/chat/2');
+        $this->post('/chat/2/reponse/1')->assertForbidden();
+        $this->assertDatabaseCount('messages', 1);
+        CareerAssistant::assertPromptedTimes(0);
+    }
+
+    public function test_failure_preserves_the_question_and_allows_another_attempt(): void
+    {
+        CareerAssistant::fake([fn () => throw new RuntimeException('Interruption')])->preventStrayPrompts();
+        $this->actingAs(User::factory()->create())->post('/messages', ['content' => 'Mon stage']);
+        $this->post('/chat/1/reponse/1')->assertStreamedContent('');
+        $this->assertDatabaseHas('messages', ['content' => 'Mon stage', 'status' => 'failed']);
+        $this->assertDatabaseCount('messages', 1);
+        $this->post('/messages/1', ['content' => 'Nouvel essai'])->assertRedirect();
+    }
+}

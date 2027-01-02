@@ -1,0 +1,14 @@
+[
+    "## Entretien\n\n**Conseil** et [guide](https://example.org/guide)\n\n- Préparer\n- Relancer\n\n",
+    "<scr",
+    "ipt>window.markdownExecuted = true</scr",
+    "ipt>\n\n![illustration](/favicon.svg?chat-image=markdown",
+    ")\n\n<im",
+    "g src=\"/favicon.svg?chat-image=html\" onerr",
+    "or=\"window.markdownExecuted = true\">\n\n",
+    "<svg onload=\"window.markdownExecuted = true\"></svg>\n\n",
+    "[piège](java",
+    "script:alert(1)) [données](data:text/html,abc) [autre](vbscript:msgbox(1))\n\n",
+    "<a href=\"javascript:alert(1)\" onclick=\"window.markdownExecuted = true\" style=\"color:red\">Test</a>\n\n",
+    "[titre](https://example.org/ \"&quot; onmouseover=&quot;window.markdownExecuted=true\")"
+]

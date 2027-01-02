@@ -1,0 +1,167 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Ai\Agents\CareerAssistant;
+use App\Http\Requests\StoreConversationRequest;
+use App\Http\Requests\StoreMessageRequest;
+use App\Models\Conversation;
+use App\Models\Message;
+use App\Support\ConversationLock;
+use Generator;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use Inertia\Inertia;
+use Inertia\Response;
+use Laravel\Ai\Responses\StreamedAgentResponse;
+use Laravel\Ai\Streaming\Events\StreamEnd;
+use Laravel\Ai\Streaming\Events\TextDelta;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Throwable;
+
+class ChatController extends Controller
+{
+    public function show(Request $request, ?Conversation $conversation = null): Response
+    {
+        if ($conversation) {
+            Gate::authorize('view', $conversation);
+        }
+
+        return Inertia::render('Chat', [
+            'conversations' => Conversation::where('user_id', $request->user()->id)
+                ->latest('updated_at')->orderByDesc('id')->get(['id', 'title'])->toArray(),
+            'current' => $conversation?->only('id', 'title'),
+            'messages' => $conversation ? $this->messages($conversation) : [],
+        ]);
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function messages(Conversation $conversation): array
+    {
+        $query = $conversation->messages()->orderBy('id')->select(['id', 'role', 'content', 'status']);
+        $messages = $query->get();
+        if ($messages->last()?->status === 'streaming' && ($lock = ConversationLock::acquire($conversation))) {
+            // Recheck after acquiring the lock: the original stream may have just finished.
+            $messages = $query->get();
+            $last = $messages->last();
+            if ($last?->status === 'streaming') {
+                $last->status = 'failed';
+            }
+            $lock->release();
+        }
+
+        return $messages->toArray();
+    }
+
+    public function store(StoreConversationRequest $request): RedirectResponse
+    {
+        $conversation = Conversation::createFor($request->user());
+
+        return to_route('conversations.show', $conversation);
+    }
+
+    public function ask(StoreMessageRequest $request, ?Conversation $conversation = null): RedirectResponse
+    {
+        $content = $request->validated('content');
+        $lock = $conversation ? ConversationLock::acquire($conversation) : null;
+        if ($conversation && ! $lock) {
+            throw ValidationException::withMessages(['content' => 'Une réponse est déjà en cours.']);
+        }
+
+        $conversation = DB::transaction(function () use ($request, $conversation, $content): Conversation {
+            $thread = $conversation
+                ? Conversation::lockForUpdate()->findOrFail($conversation->id)
+                : Conversation::createFor($request->user());
+            Gate::authorize('create', [Message::class, $thread]);
+
+            $last = $thread->messages()->latest('id')->first();
+            if ($last?->status === 'pending') {
+                throw ValidationException::withMessages(['content' => 'Une réponse est déjà en cours.']);
+            }
+            if ($last?->status === 'streaming') {
+                $last->status = 'failed';
+                $last->save();
+            }
+
+            if (! $last) {
+                $thread->update(['title' => Str::limit(Str::squish($content), 60)]);
+            } else {
+                $thread->touch();
+            }
+
+            $question = new Message(['content' => $content]);
+            $question->role = 'user';
+            $question->status = 'pending';
+            $thread->messages()->save($question);
+
+            return $thread;
+        });
+
+        return to_route('conversations.show', $conversation);
+    }
+
+    public function stream(Conversation $conversation, Message $message): StreamedResponse|JsonResponse
+    {
+        Gate::authorize('stream', [$message, $conversation]);
+
+        $lock = ConversationLock::acquire($conversation);
+        abort_if($lock === null, 409);
+
+        $claimed = $conversation->messages()->whereKey($message->id)
+            ->where('role', 'user')->whereIn('status', ['pending', 'rate_limited', 'failed', 'streaming'])
+            ->where('id', $conversation->messages()->max('id'))
+            ->update(['status' => 'streaming']);
+        abort_unless($claimed === 1, 409);
+
+        $key = 'chat:generations:'.$conversation->user_id;
+        if (RateLimiter::hit($key, 60) > 5) {
+            $conversation->messages()->whereKey($message->id)->update(['status' => 'rate_limited']);
+
+            return response()->json([
+                'message' => 'Limite de 5 réponses par minute atteinte. Réessayez dans une minute.',
+            ], 429, ['Retry-After' => RateLimiter::availableIn($key)]);
+        }
+
+        return response()->stream(function () use ($conversation, $message, $lock): Generator {
+            try {
+                $stream = (new CareerAssistant)->stream(
+                    $message->content, provider: 'openrouter', model: config('ai.chat_model')
+                )->then(function (StreamedAgentResponse $response) use ($conversation, $message): void {
+                    $end = $response->events->last();
+                    if (! $end instanceof StreamEnd || $end->reason !== 'stop' || blank($response->text)) {
+                        throw new RuntimeException('Réponse incomplète.');
+                    }
+
+                    DB::transaction(function () use ($conversation, $message, $response): void {
+                        if ($conversation->messages()->whereKey($message->id)->where('status', 'streaming')
+                            ->update(['status' => 'completed'])) {
+                            $answer = new Message(['content' => $response->text]);
+                            $answer->role = 'assistant';
+                            $answer->status = 'completed';
+                            $conversation->messages()->save($answer);
+                        }
+                    });
+                });
+
+                foreach ($stream as $event) {
+                    if ($event instanceof TextDelta) {
+                        yield $event->delta;
+                    }
+                }
+            } catch (Throwable $error) {
+                report($error);
+            } finally {
+                $conversation->messages()->whereKey($message->id)->where('status', 'streaming')
+                    ->update(['status' => 'failed']);
+                $lock->release();
+            }
+        }, 200, ['Content-Type' => 'text/plain; charset=UTF-8', 'Cache-Control' => 'private, no-store']);
+    }
+}
